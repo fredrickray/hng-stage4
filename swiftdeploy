@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+import argparse
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+MANIFEST_PATH = ROOT / "manifest.yaml"
+TEMPLATES_DIR = ROOT / "templates"
+NGINX_TEMPLATE = TEMPLATES_DIR / "nginx.conf.tpl"
+COMPOSE_TEMPLATE = TEMPLATES_DIR / "docker-compose.yml.tpl"
+NGINX_CONF_PATH = ROOT / "nginx.conf"
+COMPOSE_PATH = ROOT / "docker-compose.yml"
+
+
+def run(cmd: list[str], check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        text=True,
+        check=check,
+        capture_output=capture,
+    )
+
+
+def parse_scalar(raw: str):
+    value = raw.strip()
+    if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
+        return value[1:-1]
+    if value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    return value
+
+
+def parse_simple_yaml(text: str) -> dict:
+    data: dict = {}
+    current_section: str | None = None
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        if raw_line.startswith("  "):
+            if current_section is None:
+                raise RuntimeError("invalid manifest format")
+            line = raw_line.strip()
+            if ":" not in line:
+                raise RuntimeError(f"invalid key/value line: {line}")
+            key, val = line.split(":", 1)
+            data[current_section][key.strip()] = parse_scalar(val)
+        else:
+            line = raw_line.strip()
+            if not line.endswith(":"):
+                raise RuntimeError(f"invalid section line: {line}")
+            section = line[:-1].strip()
+            if not section:
+                raise RuntimeError("invalid empty section")
+            data[section] = {}
+            current_section = section
+    return data
+
+
+def dump_simple_yaml(data: dict) -> str:
+    lines: list[str] = []
+    for section, values in data.items():
+        lines.append(f"{section}:")
+        if isinstance(values, dict):
+            for key, value in values.items():
+                if isinstance(value, str):
+                    rendered = f'"{value}"' if any(ch in value for ch in (" ", "@", ":", "-")) else value
+                else:
+                    rendered = str(value).lower() if isinstance(value, bool) else str(value)
+                lines.append(f"  {key}: {rendered}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def load_manifest() -> dict:
+    if not MANIFEST_PATH.exists():
+        raise RuntimeError("manifest.yaml is missing")
+    try:
+        data = parse_simple_yaml(MANIFEST_PATH.read_text())
+    except Exception as err:
+        raise RuntimeError(f"invalid YAML: {err}") from err
+    if not isinstance(data, dict):
+        raise RuntimeError("manifest must be a YAML object")
+    return data
+
+
+def service_section(data: dict) -> dict:
+    # Accept both keys while preserving assignment's base shape.
+    if "services" in data and isinstance(data["services"], dict):
+        return data["services"]
+    if "service" in data and isinstance(data["service"], dict):
+        return data["service"]
+    raise RuntimeError("manifest requires a services section")
+
+
+def ensure_required_fields(data: dict) -> None:
+    svc = service_section(data)
+    nginx = data.get("nginx")
+    network = data.get("network")
+    required = {
+        "services.image": svc.get("image"),
+        "services.port": svc.get("port"),
+        "nginx.image": nginx.get("image") if isinstance(nginx, dict) else None,
+        "nginx.port": nginx.get("port") if isinstance(nginx, dict) else None,
+        "network.name": network.get("name") if isinstance(network, dict) else None,
+        "network.driver_type": network.get("driver_type") if isinstance(network, dict) else None,
+    }
+    missing = [k for k, v in required.items() if v in (None, "", [])]
+    if missing:
+        raise RuntimeError(f"missing required fields: {', '.join(missing)}")
+
+
+def render_files(manifest: dict) -> None:
+    svc = service_section(manifest)
+    nginx = manifest["nginx"]
+    network = manifest["network"]
+    mode = svc.get("mode", "stable")
+    app_version = svc.get("app_version", "1.0.0")
+    restart_policy = svc.get("restart_policy", "unless-stopped")
+
+    nginx_conf = NGINX_TEMPLATE.read_text().format(
+        service_port=svc["port"],
+        proxy_timeout=nginx.get("proxy_timeout", "10s"),
+        error_contact=nginx.get("error_contact", "devops@swiftdeploy.local"),
+    )
+    compose = COMPOSE_TEMPLATE.read_text().format(
+        service_image=svc["image"],
+        service_mode=mode,
+        app_version=app_version,
+        service_port=svc["port"],
+        nginx_image=nginx["image"],
+        nginx_port=nginx["port"],
+        network_name=network["name"],
+        network_driver=network["driver_type"],
+        restart_policy=restart_policy,
+    )
+    NGINX_CONF_PATH.write_text(nginx_conf)
+    COMPOSE_PATH.write_text(compose)
+
+
+def check_port_available(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", port))
+            return True
+        except OSError:
+            return False
+
+
+def check_nginx_syntax() -> tuple[bool, str]:
+    if not NGINX_CONF_PATH.exists():
+        return False, "nginx.conf not generated yet; run init first"
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "-v",
+        f"{NGINX_CONF_PATH}:/etc/nginx/nginx.conf:ro",
+        "nginx:latest",
+        "nginx",
+        "-t",
+    ]
+    try:
+        proc = run(cmd, check=False)
+    except FileNotFoundError:
+        return False, "docker not found"
+    output = (proc.stdout or "") + (proc.stderr or "")
+    return proc.returncode == 0, output.strip()
+
+
+def cmd_init(_: argparse.Namespace) -> int:
+    manifest = load_manifest()
+    ensure_required_fields(manifest)
+    render_files(manifest)
+    print("Generated nginx.conf and docker-compose.yml from manifest.yaml")
+    return 0
+
+
+def cmd_validate(_: argparse.Namespace) -> int:
+    checks: list[tuple[str, bool, str]] = []
+
+    try:
+        manifest = load_manifest()
+        checks.append(("manifest.yaml exists and is valid YAML", True, "ok"))
+    except Exception as err:
+        checks.append(("manifest.yaml exists and is valid YAML", False, str(err)))
+        manifest = {}
+
+    try:
+        ensure_required_fields(manifest)
+        checks.append(("required fields are present and non-empty", True, "ok"))
+    except Exception as err:
+        checks.append(("required fields are present and non-empty", False, str(err)))
+
+    image_check_ok = False
+    image_msg = "manifest unavailable"
+    try:
+        svc = service_section(manifest)
+        image = str(svc["image"])
+        proc = run(["docker", "image", "inspect", image], check=False)
+        image_check_ok = proc.returncode == 0
+        image_msg = "found locally" if image_check_ok else f"not found locally: {image}"
+    except FileNotFoundError:
+        image_msg = "docker not found"
+    except Exception as err:
+        image_msg = str(err)
+    checks.append(("service image exists locally", image_check_ok, image_msg))
+
+    port_ok = False
+    port_msg = "manifest unavailable"
+    try:
+        nginx_port = int(manifest["nginx"]["port"])
+        port_ok = check_port_available(nginx_port)
+        port_msg = "available" if port_ok else f"already bound: {nginx_port}"
+    except Exception as err:
+        port_msg = str(err)
+    checks.append(("nginx port is not already bound", port_ok, port_msg))
+
+    try:
+        if not NGINX_CONF_PATH.exists() and manifest:
+            render_files(manifest)
+        nginx_ok, nginx_msg = check_nginx_syntax()
+    except Exception as err:
+        nginx_ok, nginx_msg = False, str(err)
+    checks.append(("generated nginx.conf is syntactically valid", nginx_ok, nginx_msg))
+
+    failed = False
+    for title, ok, info in checks:
+        status = "PASS" if ok else "FAIL"
+        print(f"[{status}] {title} -> {info}")
+        if not ok:
+            failed = True
+    return 1 if failed else 0
+
+
+def compose_cmd(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    return run(["docker", "compose", "-f", str(COMPOSE_PATH), *args], check=check)
+
+
+def wait_for_health(timeout: int = 60) -> bool:
+    manifest = load_manifest()
+    nginx_port = int(manifest["nginx"]["port"])
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://localhost:{nginx_port}/healthz", timeout=2) as resp:
+                body = resp.read().decode("utf-8")
+            if '"status": "ok"' in body or '"status":"ok"' in body:
+                return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def confirm_mode(target_mode: str, timeout: int = 30) -> tuple[bool, str]:
+    manifest = load_manifest()
+    nginx_port = int(manifest["nginx"]["port"])
+    deadline = time.time() + timeout
+    last_body = ""
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://localhost:{nginx_port}/healthz", timeout=2) as resp:
+                body = resp.read().decode("utf-8")
+            last_body = body
+            if f'"mode": "{target_mode}"' in body or f'"mode":"{target_mode}"' in body:
+                return True, body
+        except Exception:
+            pass
+        time.sleep(2)
+    return False, last_body
+
+
+def cmd_deploy(_: argparse.Namespace) -> int:
+    if cmd_init(argparse.Namespace()) != 0:
+        return 1
+    compose_cmd(["up", "-d"], check=True)
+    healthy = wait_for_health(timeout=60)
+    if not healthy:
+        print("Health checks did not pass before timeout (60s)")
+        return 1
+    print("Deployment healthy")
+    return 0
+
+
+def write_manifest(manifest: dict) -> None:
+    MANIFEST_PATH.write_text(dump_simple_yaml(manifest))
+
+
+def cmd_promote(args: argparse.Namespace) -> int:
+    target_mode = args.mode
+    manifest = load_manifest()
+    svc = service_section(manifest)
+    svc["mode"] = target_mode
+    write_manifest(manifest)
+    render_files(manifest)
+    compose_cmd(["up", "-d", "--no-deps", "app"], check=True)
+
+    ok, output = confirm_mode(target_mode, timeout=30)
+    if not ok:
+        print("Mode promotion failed health confirmation")
+        if output:
+            print(output)
+        return 1
+    print(f"Promoted service to {target_mode}")
+    print(output)
+    return 0
+
+
+def cmd_teardown(args: argparse.Namespace) -> int:
+    if COMPOSE_PATH.exists():
+        compose_cmd(["down", "-v", "--remove-orphans"], check=False)
+    if args.clean:
+        for path in [NGINX_CONF_PATH, COMPOSE_PATH]:
+            if path.exists():
+                path.unlink()
+        print("Removed stack and generated configs")
+    else:
+        print("Removed stack resources")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="swiftdeploy", description="Manifest-driven stack manager")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Generate deployment config files")
+    p_init.set_defaults(func=cmd_init)
+
+    p_validate = sub.add_parser("validate", help="Run pre-flight checks")
+    p_validate.set_defaults(func=cmd_validate)
+
+    p_deploy = sub.add_parser("deploy", help="Generate and deploy stack")
+    p_deploy.set_defaults(func=cmd_deploy)
+
+    p_promote = sub.add_parser("promote", help="Promote deployment mode")
+    p_promote.add_argument("mode", choices=["canary", "stable"])
+    p_promote.set_defaults(func=cmd_promote)
+
+    p_teardown = sub.add_parser("teardown", help="Stop and remove stack")
+    p_teardown.add_argument("--clean", action="store_true", help="Delete generated configs")
+    p_teardown.set_defaults(func=cmd_teardown)
+
+    return p
+
+
+def main() -> int:
+    args = parser().parse_args()
+    try:
+        return args.func(args)
+    except subprocess.CalledProcessError as err:
+        print(err.stderr or err.stdout or str(err))
+        return 1
+    except Exception as err:
+        print(str(err))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
