@@ -1,0 +1,13 @@
+{
+  "thresholds": {
+    "infrastructure": {
+      "disk_free_gb_min": 10.0,
+      "cpu_load_1m_max": 2.0
+    },
+    "canary": {
+      "error_rate_max": 0.01,
+      "p99_latency_ms_max": 500.0,
+      "window_seconds": 30
+    }
+  }
+}

@@ -11,6 +11,8 @@ nginx.conf
 
 # Local screenshot/log artifacts
 submission-artifacts/
+history.jsonl
+audit_report.md
 
 # Optional local env files
 .env

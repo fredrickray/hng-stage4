@@ -14,3 +14,10 @@ nginx:
 network:
   name: "swiftdeploy-net"
   driver_type: bridge
+
+policy:
+  infra_min_disk_free_gb: 10
+  infra_max_cpu_load: 2.0
+  canary_max_error_rate: 0.01
+  canary_max_p99_latency_ms: 500
+  canary_window_seconds: 30

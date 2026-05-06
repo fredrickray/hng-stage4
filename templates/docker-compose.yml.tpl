@@ -41,6 +41,21 @@ services:
     security_opt:
       - no-new-privileges:true
 
+  opa:
+    image: openpolicyagent/opa:latest
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--set=decision_logs.console=true", "/policies"]
+    volumes:
+      - ./policies:/policies:ro
+      - ./policy-data.json:/config/policy-data.json:ro
+    networks:
+      - {network_name}
+    restart: {restart_policy}
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
 networks:
   {network_name}:
     driver: {network_driver}

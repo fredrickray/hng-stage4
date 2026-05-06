@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 import argparse
+import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
+
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST_PATH = ROOT / "manifest.yaml"
@@ -14,15 +19,26 @@ NGINX_TEMPLATE = TEMPLATES_DIR / "nginx.conf.tpl"
 COMPOSE_TEMPLATE = TEMPLATES_DIR / "docker-compose.yml.tpl"
 NGINX_CONF_PATH = ROOT / "nginx.conf"
 COMPOSE_PATH = ROOT / "docker-compose.yml"
+POLICY_DATA_PATH = ROOT / "policy-data.json"
+HISTORY_PATH = ROOT / "history.jsonl"
+AUDIT_REPORT_PATH = ROOT / "audit_report.md"
 
 
-def run(cmd: list[str], check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str],
+    check: bool = True,
+    capture: bool = True,
+    timeout: int | None = None,
+    stdin: str | None = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
         cwd=str(ROOT),
         text=True,
         check=check,
         capture_output=capture,
+        timeout=timeout,
+        input=stdin,
     )
 
 
@@ -34,6 +50,10 @@ def parse_scalar(raw: str):
         return value.lower() == "true"
     try:
         return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
     except ValueError:
         pass
     return value
@@ -93,7 +113,6 @@ def load_manifest() -> dict:
 
 
 def service_section(data: dict) -> dict:
-    # Accept both keys while preserving assignment's base shape.
     if "services" in data and isinstance(data["services"], dict):
         return data["services"]
     if "service" in data and isinstance(data["service"], dict):
@@ -116,6 +135,35 @@ def ensure_required_fields(data: dict) -> None:
     missing = [k for k, v in required.items() if v in (None, "", [])]
     if missing:
         raise RuntimeError(f"missing required fields: {', '.join(missing)}")
+
+
+def policy_section(manifest: dict) -> dict:
+    policy = manifest.get("policy", {})
+    return {
+        "infra_min_disk_free_gb": float(policy.get("infra_min_disk_free_gb", 10)),
+        "infra_max_cpu_load": float(policy.get("infra_max_cpu_load", 2.0)),
+        "canary_max_error_rate": float(policy.get("canary_max_error_rate", 0.01)),
+        "canary_max_p99_latency_ms": float(policy.get("canary_max_p99_latency_ms", 500)),
+        "canary_window_seconds": int(policy.get("canary_window_seconds", 30)),
+    }
+
+
+def write_policy_data(manifest: dict) -> None:
+    p = policy_section(manifest)
+    payload = {
+        "thresholds": {
+            "infrastructure": {
+                "disk_free_gb_min": p["infra_min_disk_free_gb"],
+                "cpu_load_1m_max": p["infra_max_cpu_load"],
+            },
+            "canary": {
+                "error_rate_max": p["canary_max_error_rate"],
+                "p99_latency_ms_max": p["canary_max_p99_latency_ms"],
+                "window_seconds": p["canary_window_seconds"],
+            },
+        }
+    }
+    POLICY_DATA_PATH.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def render_files(manifest: dict) -> None:
@@ -144,6 +192,7 @@ def render_files(manifest: dict) -> None:
     )
     NGINX_CONF_PATH.write_text(nginx_conf)
     COMPOSE_PATH.write_text(compose)
+    write_policy_data(manifest)
 
 
 def check_port_available(port: int) -> bool:
@@ -163,6 +212,8 @@ def check_nginx_syntax() -> tuple[bool, str]:
         "docker",
         "run",
         "--rm",
+        "--add-host",
+        "app:127.0.0.1",
         "-v",
         f"{NGINX_CONF_PATH}:/etc/nginx/nginx.conf:ro",
         "nginx:latest",
@@ -177,30 +228,244 @@ def check_nginx_syntax() -> tuple[bool, str]:
     return proc.returncode == 0, output.strip()
 
 
+def compose_cmd(args: list[str], check: bool = True, timeout: int | None = None, stdin: str | None = None):
+    return run(["docker", "compose", "-f", str(COMPOSE_PATH), *args], check=check, timeout=timeout, stdin=stdin)
+
+
+def append_history(event: dict) -> None:
+    payload = {"ts": datetime.now(timezone.utc).isoformat(), **event}
+    with HISTORY_PATH.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(payload) + "\n")
+
+
+def collect_host_stats() -> dict:
+    disk = shutil.disk_usage(ROOT)
+    try:
+        load = os.getloadavg()[0]
+    except (AttributeError, OSError):
+        load = 0.0
+    mem_total = 0
+    mem_available = 0
+    if sys.platform == "darwin":
+        vm = run(["vm_stat"], check=False)
+        if vm.returncode == 0:
+            page_size = 4096
+            for line in vm.stdout.splitlines():
+                if "page size of" in line:
+                    parts = line.split()
+                    for idx, item in enumerate(parts):
+                        if item == "of" and idx + 1 < len(parts):
+                            try:
+                                page_size = int(parts[idx + 1].replace(".", ""))
+                            except ValueError:
+                                page_size = 4096
+                if "Pages free" in line:
+                    free_pages = int(line.split(":")[1].strip().replace(".", ""))
+                    mem_available = free_pages * page_size
+                if "Pages active" in line or "Pages inactive" in line or "Pages wired down" in line:
+                    mem_total += int(line.split(":")[1].strip().replace(".", "")) * page_size
+            mem_total += mem_available
+    return {
+        "disk_free_gb": disk.free / (1024**3),
+        "cpu_load_1m": float(load),
+        "memory_total_mb": round(mem_total / (1024**2), 2) if mem_total else 0.0,
+        "memory_available_mb": round(mem_available / (1024**2), 2) if mem_available else 0.0,
+    }
+
+
+def parse_prom_metrics(text: str) -> dict:
+    counters: dict[tuple[str, str, str], float] = {}
+    buckets: list[tuple[float, float]] = []
+    app_mode = 0.0
+    chaos_active = 0.0
+    for line in text.splitlines():
+        row = line.strip()
+        if not row or row.startswith("#"):
+            continue
+        if row.startswith("http_requests_total{"):
+            labels, value = row.split("} ", 1)
+            label_text = labels.split("{", 1)[1]
+            label_parts = {}
+            for item in label_text.split(","):
+                k, v = item.split("=", 1)
+                label_parts[k] = v.strip('"')
+            counters[(label_parts.get("method", ""), label_parts.get("path", ""), label_parts.get("status_code", ""))] = float(
+                value
+            )
+        elif row.startswith("http_request_duration_seconds_bucket{"):
+            labels, value = row.split("} ", 1)
+            le = labels.split('le="', 1)[1].split('"', 1)[0]
+            bound = float("inf") if le == "+Inf" else float(le)
+            buckets.append((bound, float(value)))
+        elif row.startswith("app_mode "):
+            app_mode = float(row.split(" ", 1)[1])
+        elif row.startswith("chaos_active "):
+            chaos_active = float(row.split(" ", 1)[1])
+    return {"counters": counters, "buckets": sorted(buckets, key=lambda x: x[0]), "app_mode": app_mode, "chaos_active": chaos_active}
+
+
+def scrape_metrics() -> dict:
+    manifest = load_manifest()
+    port = int(manifest["nginx"]["port"])
+    with urllib.request.urlopen(f"http://localhost:{port}/metrics", timeout=4) as resp:
+        text = resp.read().decode("utf-8")
+    return parse_prom_metrics(text)
+
+
+def rate_and_p99(samples: list[dict]) -> tuple[float, float, float]:
+    if len(samples) < 2:
+        return 0.0, 0.0, 0.0
+    first = samples[0]
+    last = samples[-1]
+    elapsed = max(1e-6, last["t"] - first["t"])
+    total_first = sum(first["metrics"]["counters"].values())
+    total_last = sum(last["metrics"]["counters"].values())
+    req_per_s = max(0.0, (total_last - total_first) / elapsed)
+    err_first = sum(v for (m, p, s), v in first["metrics"]["counters"].items() if s.startswith("5"))
+    err_last = sum(v for (m, p, s), v in last["metrics"]["counters"].items() if s.startswith("5"))
+    err_delta = max(0.0, err_last - err_first)
+    req_delta = max(0.0, total_last - total_first)
+    error_rate = (err_delta / req_delta) if req_delta > 0 else 0.0
+
+    total_count = 0.0
+    for bound, count in last["metrics"]["buckets"]:
+        if bound == float("inf"):
+            total_count = count
+            break
+    target = total_count * 0.99
+    p99_s = 0.0
+    for bound, count in last["metrics"]["buckets"]:
+        if count >= target:
+            p99_s = 10.0 if bound == float("inf") else bound
+            break
+    return req_per_s, error_rate, p99_s * 1000
+
+
+def ensure_opa_ready() -> tuple[bool, str]:
+    try:
+        compose_cmd(["up", "-d", "opa"], check=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return False, "OPA bootstrap timed out while starting container"
+    except FileNotFoundError:
+        return False, "docker/compose not found"
+    except subprocess.CalledProcessError as err:
+        return False, f"failed to start OPA: {(err.stderr or err.stdout or str(err)).strip()}"
+
+    deadline = time.time() + 90
+    last_msg = "OPA not ready yet"
+    while time.time() < deadline:
+        ps = compose_cmd(["ps", "opa"], check=False, timeout=15)
+        ps_text = (ps.stdout or "") + (ps.stderr or "")
+        if "running" not in ps_text.lower():
+            logs = compose_cmd(["logs", "opa", "--tail", "20"], check=False, timeout=15)
+            logs_text = ((logs.stdout or "") + (logs.stderr or "")).strip()
+            if logs_text:
+                last_msg = f"OPA container not running: {logs_text.splitlines()[-1]}"
+            else:
+                last_msg = "OPA container not running yet"
+            time.sleep(2)
+            continue
+
+        test = compose_cmd(["exec", "-T", "opa", "opa", "version"], check=False, timeout=10)
+        if test.returncode == 0:
+            return True, "ok"
+        last_msg = "OPA container is running but policy CLI is not responding yet"
+        time.sleep(2)
+
+    return False, f"OPA bootstrap timed out: {last_msg}"
+
+
+def query_opa(domain: str, input_payload: dict) -> tuple[bool, dict]:
+    ready, message = ensure_opa_ready()
+    if not ready:
+        return False, {"domain": domain, "allow": False, "reasons": [message], "error": "opa_unavailable"}
+    query = f"data.swiftdeploy.{domain}.decision"
+    input_json = json.dumps(input_payload)
+    cmd = [
+        "exec",
+        "-T",
+        "opa",
+        "sh",
+        "-lc",
+        f'cat > /tmp/input.json && opa eval -f json -d /policies -d /config/policy-data.json -i /tmp/input.json "{query}"',
+    ]
+    try:
+        proc = compose_cmd(cmd, check=False, timeout=15, stdin=input_json)
+    except subprocess.TimeoutExpired:
+        return False, {"domain": domain, "allow": False, "reasons": ["OPA query timed out"], "error": "opa_timeout"}
+    except Exception as err:
+        return False, {"domain": domain, "allow": False, "reasons": [str(err)], "error": "opa_exec_error"}
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "unknown OPA error").strip()
+        return False, {"domain": domain, "allow": False, "reasons": [msg], "error": "opa_query_error"}
+    try:
+        body = json.loads(proc.stdout or "{}")
+        result = body["result"][0]["expressions"][0]["value"]
+        if not isinstance(result, dict) or "allow" not in result or "reasons" not in result:
+            raise ValueError("invalid decision shape")
+        return True, result
+    except Exception as err:
+        return False, {"domain": domain, "allow": False, "reasons": [f"invalid OPA response: {err}"], "error": "opa_parse_error"}
+
+
+def run_predeploy_policy() -> tuple[bool, list[dict]]:
+    stats = collect_host_stats()
+    ok, decision = query_opa("infrastructure", {"context": {"stage": "pre-deploy"}, "host": stats})
+    decisions = [decision]
+    if not ok or not bool(decision.get("allow", False)):
+        return False, decisions
+    return True, decisions
+
+
+def run_prepromote_policy() -> tuple[bool, list[dict], dict]:
+    window: list[dict] = []
+    start = time.time()
+    while time.time() - start < 30:
+        try:
+            m = scrape_metrics()
+            window.append({"t": time.time(), "metrics": m})
+        except Exception:
+            pass
+        time.sleep(2)
+    req_per_s, error_rate, p99_ms = rate_and_p99(window)
+    payload = {"context": {"stage": "pre-promote"}, "metrics": {"window_seconds": 30, "request_rate_rps": req_per_s, "error_rate": error_rate, "p99_latency_ms": p99_ms}}
+    ok, decision = query_opa("canary", payload)
+    return bool(ok and decision.get("allow", False)), [decision], payload["metrics"]
+
+
+def print_decisions(decisions: list[dict]) -> None:
+    for dec in decisions:
+        domain = dec.get("domain", "unknown")
+        allow = bool(dec.get("allow", False))
+        reasons = dec.get("reasons", [])
+        status = "PASS" if allow else "FAIL"
+        print(f"[{status}] policy::{domain}")
+        if reasons:
+            for reason in reasons:
+                print(f"  - {reason}")
+
+
 def cmd_init(_: argparse.Namespace) -> int:
     manifest = load_manifest()
     ensure_required_fields(manifest)
     render_files(manifest)
-    print("Generated nginx.conf and docker-compose.yml from manifest.yaml")
+    print("Generated nginx.conf, docker-compose.yml and policy-data.json from manifest.yaml")
     return 0
 
 
 def cmd_validate(_: argparse.Namespace) -> int:
     checks: list[tuple[str, bool, str]] = []
-
     try:
         manifest = load_manifest()
         checks.append(("manifest.yaml exists and is valid YAML", True, "ok"))
     except Exception as err:
         checks.append(("manifest.yaml exists and is valid YAML", False, str(err)))
         manifest = {}
-
     try:
         ensure_required_fields(manifest)
         checks.append(("required fields are present and non-empty", True, "ok"))
     except Exception as err:
         checks.append(("required fields are present and non-empty", False, str(err)))
-
     image_check_ok = False
     image_msg = "manifest unavailable"
     try:
@@ -214,7 +479,6 @@ def cmd_validate(_: argparse.Namespace) -> int:
     except Exception as err:
         image_msg = str(err)
     checks.append(("service image exists locally", image_check_ok, image_msg))
-
     port_ok = False
     port_msg = "manifest unavailable"
     try:
@@ -224,7 +488,6 @@ def cmd_validate(_: argparse.Namespace) -> int:
     except Exception as err:
         port_msg = str(err)
     checks.append(("nginx port is not already bound", port_ok, port_msg))
-
     try:
         if not NGINX_CONF_PATH.exists() and manifest:
             render_files(manifest)
@@ -232,7 +495,6 @@ def cmd_validate(_: argparse.Namespace) -> int:
     except Exception as err:
         nginx_ok, nginx_msg = False, str(err)
     checks.append(("generated nginx.conf is syntactically valid", nginx_ok, nginx_msg))
-
     failed = False
     for title, ok, info in checks:
         status = "PASS" if ok else "FAIL"
@@ -240,10 +502,6 @@ def cmd_validate(_: argparse.Namespace) -> int:
         if not ok:
             failed = True
     return 1 if failed else 0
-
-
-def compose_cmd(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
-    return run(["docker", "compose", "-f", str(COMPOSE_PATH), *args], check=check)
 
 
 def wait_for_health(timeout: int = 60) -> bool:
@@ -280,8 +538,18 @@ def confirm_mode(target_mode: str, timeout: int = 30) -> tuple[bool, str]:
     return False, last_body
 
 
+def write_manifest(manifest: dict) -> None:
+    MANIFEST_PATH.write_text(dump_simple_yaml(manifest))
+
+
 def cmd_deploy(_: argparse.Namespace) -> int:
     if cmd_init(argparse.Namespace()) != 0:
+        return 1
+    allowed, decisions = run_predeploy_policy()
+    print_decisions(decisions)
+    append_history({"event": "policy_check", "stage": "pre-deploy", "decisions": decisions})
+    if not allowed:
+        print("Deployment blocked by policy")
         return 1
     compose_cmd(["up", "-d"], check=True)
     healthy = wait_for_health(timeout=60)
@@ -292,27 +560,167 @@ def cmd_deploy(_: argparse.Namespace) -> int:
     return 0
 
 
-def write_manifest(manifest: dict) -> None:
-    MANIFEST_PATH.write_text(dump_simple_yaml(manifest))
-
-
 def cmd_promote(args: argparse.Namespace) -> int:
     target_mode = args.mode
+    allowed, decisions, metrics = run_prepromote_policy()
+    print_decisions(decisions)
+    print(f'Pre-promote sample: error_rate={metrics["error_rate"]:.4f}, p99_latency_ms={metrics["p99_latency_ms"]:.2f}')
+    append_history({"event": "policy_check", "stage": "pre-promote", "metrics": metrics, "decisions": decisions})
+    if not allowed:
+        print("Promotion blocked by policy")
+        return 1
     manifest = load_manifest()
     svc = service_section(manifest)
+    prev_mode = svc.get("mode", "stable")
     svc["mode"] = target_mode
     write_manifest(manifest)
     render_files(manifest)
     compose_cmd(["up", "-d", "--no-deps", "app"], check=True)
-
     ok, output = confirm_mode(target_mode, timeout=30)
     if not ok:
         print("Mode promotion failed health confirmation")
         if output:
             print(output)
         return 1
+    append_history({"event": "mode_change", "from": prev_mode, "to": target_mode})
     print(f"Promoted service to {target_mode}")
     print(output)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    samples: list[dict] = []
+    last_mode = None
+    last_chaos = None
+    interval = max(1, args.interval)
+    max_iterations = args.iterations if args.iterations and args.iterations > 0 else None
+    iteration = 0
+    while True:
+        iteration += 1
+        now = time.time()
+        try:
+            metrics = scrape_metrics()
+            samples.append({"t": now, "metrics": metrics})
+            cutoff = now - 30
+            samples = [s for s in samples if s["t"] >= cutoff]
+            req_per_s, error_rate, p99_ms = rate_and_p99(samples)
+            infra_ok, infra_dec = query_opa(
+                "infrastructure",
+                {"context": {"stage": "status"}, "host": collect_host_stats()},
+            )
+            canary_ok, canary_dec = query_opa(
+                "canary",
+                {
+                    "context": {"stage": "status"},
+                    "metrics": {
+                        "window_seconds": 30,
+                        "request_rate_rps": req_per_s,
+                        "error_rate": error_rate,
+                        "p99_latency_ms": p99_ms,
+                    },
+                },
+            )
+            os.system("clear")
+            print("SwiftDeploy Status Dashboard")
+            print("=" * 36)
+            print(f"Time: {datetime.now().isoformat(timespec='seconds')}")
+            print(f"Mode: {'canary' if metrics['app_mode'] == 1 else 'stable'}")
+            print(f"Chaos: {int(metrics['chaos_active'])}")
+            print(f"Req/s (30s): {req_per_s:.2f}")
+            print(f"P99 latency (30s): {p99_ms:.2f}ms")
+            print()
+            print("Policy Compliance")
+            print("-----------------")
+            print(f"- infrastructure: {'PASS' if infra_ok and infra_dec.get('allow') else 'FAIL'}")
+            for reason in infra_dec.get("reasons", []):
+                print(f"  * {reason}")
+            print(f"- canary_safety: {'PASS' if canary_ok and canary_dec.get('allow') else 'FAIL'}")
+            for reason in canary_dec.get("reasons", []):
+                print(f"  * {reason}")
+
+            mode_now = "canary" if metrics["app_mode"] == 1 else "stable"
+            chaos_now = int(metrics["chaos_active"])
+            if last_mode is not None and last_mode != mode_now:
+                append_history({"event": "mode_change", "from": last_mode, "to": mode_now, "source": "status"})
+            if last_chaos is not None and last_chaos != chaos_now:
+                append_history({"event": "chaos_change", "from": last_chaos, "to": chaos_now})
+            last_mode = mode_now
+            last_chaos = chaos_now
+            append_history(
+                {
+                    "event": "status_scrape",
+                    "mode": mode_now,
+                    "chaos_active": chaos_now,
+                    "request_rate_rps": req_per_s,
+                    "error_rate": error_rate,
+                    "p99_latency_ms": p99_ms,
+                    "policy": {"infrastructure": infra_dec, "canary": canary_dec},
+                }
+            )
+        except KeyboardInterrupt:
+            print("\nStopped status dashboard")
+            return 0
+        except Exception as err:
+            print(f"status scrape error: {err}")
+            append_history({"event": "status_error", "message": str(err)})
+        if max_iterations and iteration >= max_iterations:
+            return 0
+        time.sleep(interval)
+
+
+def cmd_audit(_: argparse.Namespace) -> int:
+    if not HISTORY_PATH.exists():
+        print("history.jsonl not found; run swiftdeploy status first")
+        return 1
+    rows = [json.loads(line) for line in HISTORY_PATH.read_text().splitlines() if line.strip()]
+    mode_events = [r for r in rows if r.get("event") == "mode_change"]
+    chaos_events = [r for r in rows if r.get("event") == "chaos_change"]
+    violations = []
+    for r in rows:
+        if r.get("event") == "policy_check":
+            for decision in r.get("decisions", []):
+                if not decision.get("allow", False):
+                    violations.append({"ts": r.get("ts", ""), "stage": r.get("stage", ""), "domain": decision.get("domain", ""), "reasons": decision.get("reasons", [])})
+        if r.get("event") == "status_scrape":
+            for domain_name in ("infrastructure", "canary"):
+                d = r.get("policy", {}).get(domain_name, {})
+                if isinstance(d, dict) and not d.get("allow", True):
+                    violations.append(
+                        {
+                            "ts": r.get("ts", ""),
+                            "stage": "status",
+                            "domain": d.get("domain", domain_name),
+                            "reasons": d.get("reasons", []),
+                        }
+                    )
+    report = []
+    report.append("# SwiftDeploy Audit Report")
+    report.append("")
+    report.append("## Timeline")
+    report.append("")
+    report.append("| Timestamp (UTC) | Event | Summary |")
+    report.append("|---|---|---|")
+    for ev in sorted(mode_events + chaos_events, key=lambda r: r.get("ts", "")):
+        if ev.get("event") == "mode_change":
+            summary = f"mode changed from `{ev.get('from')}` to `{ev.get('to')}`"
+        else:
+            summary = f"chaos changed from `{ev.get('from')}` to `{ev.get('to')}`"
+        report.append(f"| {ev.get('ts','')} | {ev.get('event','')} | {summary} |")
+    if len(report) == 6:
+        report.append("| - | - | No timeline events captured yet |")
+    report.append("")
+    report.append("## Policy Violations")
+    report.append("")
+    if not violations:
+        report.append("No policy violations observed in the available history.")
+    else:
+        for v in violations:
+            report.append(f"- **{v['ts']}** `[{v['stage']}]` `{v['domain']}`")
+            for reason in v.get("reasons", []):
+                report.append(f"  - {reason}")
+    report.append("")
+    AUDIT_REPORT_PATH.write_text("\n".join(report) + "\n")
+    print(f"Generated {AUDIT_REPORT_PATH.name}")
     return 0
 
 
@@ -320,7 +728,7 @@ def cmd_teardown(args: argparse.Namespace) -> int:
     if COMPOSE_PATH.exists():
         compose_cmd(["down", "-v", "--remove-orphans"], check=False)
     if args.clean:
-        for path in [NGINX_CONF_PATH, COMPOSE_PATH]:
+        for path in [NGINX_CONF_PATH, COMPOSE_PATH, POLICY_DATA_PATH]:
             if path.exists():
                 path.unlink()
         print("Removed stack and generated configs")
@@ -332,24 +740,24 @@ def cmd_teardown(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="swiftdeploy", description="Manifest-driven stack manager")
     sub = p.add_subparsers(dest="command", required=True)
-
     p_init = sub.add_parser("init", help="Generate deployment config files")
     p_init.set_defaults(func=cmd_init)
-
     p_validate = sub.add_parser("validate", help="Run pre-flight checks")
     p_validate.set_defaults(func=cmd_validate)
-
-    p_deploy = sub.add_parser("deploy", help="Generate and deploy stack")
+    p_deploy = sub.add_parser("deploy", help="Generate and deploy stack (policy-gated)")
     p_deploy.set_defaults(func=cmd_deploy)
-
-    p_promote = sub.add_parser("promote", help="Promote deployment mode")
+    p_promote = sub.add_parser("promote", help="Promote deployment mode (policy-gated)")
     p_promote.add_argument("mode", choices=["canary", "stable"])
     p_promote.set_defaults(func=cmd_promote)
-
+    p_status = sub.add_parser("status", help="Live status dashboard and history logger")
+    p_status.add_argument("--interval", type=int, default=2, help="scrape interval seconds")
+    p_status.add_argument("--iterations", type=int, default=0, help="for testing, stop after N loops")
+    p_status.set_defaults(func=cmd_status)
+    p_audit = sub.add_parser("audit", help="Generate markdown audit report from history")
+    p_audit.set_defaults(func=cmd_audit)
     p_teardown = sub.add_parser("teardown", help="Stop and remove stack")
     p_teardown.add_argument("--clean", action="store_true", help="Delete generated configs")
     p_teardown.set_defaults(func=cmd_teardown)
-
     return p
 
 
@@ -358,7 +766,7 @@ def main() -> int:
     try:
         return args.func(args)
     except subprocess.CalledProcessError as err:
-        print(err.stderr or err.stdout or str(err))
+        print((err.stderr or err.stdout or str(err)).strip())
         return 1
     except Exception as err:
         print(str(err))
@@ -367,3 +775,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
